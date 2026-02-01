@@ -1,0 +1,1 @@
+rm runner *.mlir *.o *.ll *.ptx

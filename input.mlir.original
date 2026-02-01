@@ -1,0 +1,21 @@
+module {
+  func.func @f() -> i32 {
+    %cst = arith.constant dense<20> : tensor<i8>
+    %generated = tensor.generate  {
+    ^bb0(%arg0: index):
+      %5 = index.castu %arg0 : index to i8
+      tensor.yield %5 : i8
+    } : tensor<20xi8>
+    %0 = arith.extui %generated : tensor<20xi8> to tensor<20xi16>
+    %1 = arith.extui %generated : tensor<20xi8> to tensor<20xi16>
+    %cst_0 = arith.constant dense<0> : tensor<1xi8>
+    %2 = tosa.mul %0, %1, %cst_0 : (tensor<20xi16>, tensor<20xi16>, tensor<1xi8>) -> tensor<20xi16>
+    %3 = tosa.reduce_sum %2 {axis = 0 : i32} : (tensor<20xi16>) -> tensor<1xi16>
+    %extracted_slice = tensor.extract_slice %3[0] [1] [1] : tensor<1xi16> to tensor<i16>
+    %4 = arith.extui %extracted_slice : tensor<i16> to tensor<i32>
+    %extracted = tensor.extract %4[] : tensor<i32>
+    return %extracted : i32
+  }
+}
+
+

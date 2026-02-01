@@ -1,0 +1,128 @@
+#!/bin/bash
+set -e  # Exit on any error
+
+# Step 1: TOSA → Linalg
+mlir-opt input.mlir.original \
+  --pass-pipeline='builtin.module(func.func(tosa-to-linalg))' \
+  -o 01_linalg.mlir
+
+# Step 2: Element-wise ops → Linalg
+mlir-opt 01_linalg.mlir \
+  --pass-pipeline='builtin.module(func.func(convert-elementwise-to-linalg))' \
+  -o 02_elementwise.mlir
+
+# # Step 3: Bufferize (tensor → memref)
+# mlir-opt 02_elementwise.mlir \
+#   --one-shot-bufferize="bufferize-function-boundaries" \
+#   -o 03_bufferized.mlir
+
+# # Step 4: Linalg → Parallel Loops
+# mlir-opt 03_bufferized.mlir \
+#   --pass-pipeline='builtin.module(func.func(convert-linalg-to-parallel-loops))' \
+#   -o 04_parallel_loops.mlir
+
+# # Step 5: Map parallel loops to GPU
+# mlir-opt 04_parallel_loops.mlir \
+#   --pass-pipeline='builtin.module(func.func(gpu-map-parallel-loops,convert-parallel-loops-to-gpu))' \
+#   -o 05_gpu_launches.mlir
+
+# # Step 6: Outline GPU kernels (gpu.launch → gpu.launch_func)
+# mlir-opt 05_gpu_launches.mlir \
+#   --gpu-kernel-outlining \
+#   -o 06_outlined.mlir
+
+# # Step 7: Promote memory to GPU (THIS IS THE KEY STEP)
+# mlir-opt 06_outlined.mlir \
+#   --test-gpu-memory-promotion \
+#   -o 07_gpu_memory.mlir
+
+# Step 3: Bufferize with GPU memory space
+mlir-opt 02_elementwise.mlir \
+  --one-shot-bufferize="bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map" \
+  -o 03_bufferized.mlir
+
+# Step 4: Linalg → Parallel Loops  
+mlir-opt 03_bufferized.mlir \
+  --pass-pipeline='builtin.module(func.func(convert-linalg-to-parallel-loops))' \
+  -o 04_parallel_loops.mlir
+
+# Step 5: Map to GPU
+mlir-opt 04_parallel_loops.mlir \
+  --pass-pipeline='builtin.module(func.func(gpu-map-parallel-loops,convert-parallel-loops-to-gpu))' \
+  -o 05_gpu_launches.mlir
+
+# Step 6: Outline kernels
+mlir-opt 05_gpu_launches.mlir \
+  --gpu-kernel-outlining \
+  -o 06_outlined.mlir
+
+# Step 7: THIS IS KEY - explicitly map memory to GPU address space
+mlir-opt 06_outlined.mlir \
+  --pass-pipeline='builtin.module(func.func(gpu-launch-to-gpu-runtime))' \
+  -o 07_gpu_runtime.mlir
+
+
+# Step 8: Add async regions for data transfers
+mlir-opt 07_gpu_memory.mlir \
+  --gpu-async-region \
+  -o 08_async.mlir
+
+# Step 9: Convert GPU dialect to NVVM
+mlir-opt 08_async.mlir \
+  --pass-pipeline='builtin.module(gpu.module(convert-gpu-to-nvvm))' \
+  -o 09_nvvm.mlir
+
+# Step 10: Convert SCF to CF and attach NVVM targets
+mlir-opt 09_nvvm.mlir \
+  --convert-scf-to-cf \
+  --nvvm-attach-target="module=f_kernel chip=sm_86 O=3" \
+  --nvvm-attach-target="module=f_kernel_0 chip=sm_86 O=3" \
+  --nvvm-attach-target="module=f_kernel_1 chip=sm_86 O=3" \
+  --nvvm-attach-target="module=f_kernel_2 chip=sm_86 O=3" \
+  -o 10_targets.mlir
+
+# Step 11: Lower GPU kernels to LLVM
+mlir-opt 10_targets.mlir \
+  --pass-pipeline='builtin.module(gpu.module(lower-affine,convert-index-to-llvm,convert-arith-to-llvm,reconcile-unrealized-casts))' \
+  -o 11_gpu_llvm.mlir
+
+# Step 12: Serialize GPU kernels to binary
+mlir-opt 11_gpu_llvm.mlir \
+  --gpu-module-to-binary="format=isa toolkit=/usr/local/cuda" \
+  -o 12_binary.mlir
+
+# Step 13: Convert host code to LLVM
+mlir-opt 12_binary.mlir \
+  --gpu-to-llvm \
+  --expand-strided-metadata \
+  --lower-affine \
+  --convert-index-to-llvm \
+  --convert-arith-to-llvm \
+  --convert-cf-to-llvm \
+  --finalize-memref-to-llvm \
+  --convert-func-to-llvm \
+  --reconcile-unrealized-casts \
+  -o 13_host_llvm.mlir
+
+# Step 14: Translate to LLVM IR
+mlir-translate 13_host_llvm.mlir --mlir-to-llvmir -o 14_output.ll
+
+# Step 15: Compile to object file
+llc 14_output.ll -filetype=obj -relocation-model=pic -o 15_output.o
+
+# Step 16: Link with system g++ instead of conda's clang
+/usr/bin/g++ main.cpp 15_output.o -o runner \
+  -I/usr/local/cuda-12.6/include \
+  -L/home/UFAD/isen/mlir-install/lib \
+  -L/usr/local/cuda-12.6/targets/x86_64-linux/lib \
+  -L/usr/local/cuda-12.6/lib64 \
+  -L/usr/lib64 \
+  -Wl,-rpath,/home/UFAD/isen/mlir-install/lib \
+  -Wl,-rpath,/usr/local/cuda-12.6/lib64 \
+  -lmlir_cuda_runtime \
+  -lmlir_c_runner_utils \
+  -lmlir_async_runtime \
+  -lcuda \
+  -lstdc++ -lpthread
+
+echo "Done! Run: ./runner"
